@@ -73,5 +73,7 @@ The verifier rebuilds each sequence's `context.session` from the PEP rule and
 recomputes every expected decision from the scenario policy. It also checks
 each `pep_event` against the step's `dispatched` flag, and each
 `also_conformant` sequence against the requests a PEP sends when it records a
-cancelled call's effects. With `--pdp`, it
+cancelled call's effects. It fails if two sequences have the same steps and
+`pep_event`s, or if a `pep_event` value is used by no sequence, so a dropped
+`pep_event` cannot silently turn one case into a copy of another. With `--pdp`, it
 also sends each request to the PDP and compares the decisions.

@@ -8,8 +8,10 @@
 // Without --pdp, the verifier rebuilds each sequence's context.session from the
 // scenario's PEP rule and recomputes every expected decision from the scenario
 // policy. It also checks that each step's pep_event agrees with its dispatched
-// flag, and that every sequence named in also_conformant holds the requests a
-// PEP sends when it records a cancelled call's effects anyway. With --pdp, it also POSTs each request to <url>/access/v1/evaluation or
+// flag, that every sequence named in also_conformant holds the requests a
+// PEP sends when it records a cancelled call's effects anyway, that no two
+// sequences have the same steps and pep_events, and that every pep_event the
+// scenario defines is used. With --pdp, it also POSTs each request to <url>/access/v1/evaluation or
 // <url>/access/v1/evaluations and compares the decisions. The PDP must be
 // configured with the scenario policy.
 
@@ -118,6 +120,29 @@ function checkSequence(vector, scenario, vectorsById) {
   }
 }
 
+// Two sequences may send identical PDP traffic (the timeout sequence does, on
+// purpose), but each must differ in at least one step's pep_event or request.
+// Every pep_event the scenario defines, other than the default, must be used.
+// Without these checks, dropping a pep_event can silently turn one vector into
+// a copy of another, and a PEP-side harness would stop testing that case.
+function checkSequencesDistinct(vectors, scenario) {
+  const sequences = vectors.filter((vector) => vector.kind === "sequence");
+  const seen = new Map();
+  for (const vector of sequences) {
+    const key = JSON.stringify(
+      vector.steps.map((step) => [step.pep_event ?? "completed", step.request]),
+    );
+    assert.ok(!seen.has(key), `${vector.id}: same steps and pep_events as ${seen.get(key)}`);
+    seen.set(key, vector.id);
+  }
+  const used = new Set(
+    sequences.flatMap((vector) => vector.steps.map((step) => step.pep_event ?? "completed")),
+  );
+  for (const event of Object.keys(scenario.pep_events.values)) {
+    assert.ok(used.has(event), `pep_event ${event} is used by no sequence`);
+  }
+}
+
 function checkBatch(vector) {
   const decisions = batchItems(vector.request).map(decide);
   assert.deepEqual(decisions, vector.expected_decisions, `${vector.id}: expected_decisions`);
@@ -157,6 +182,7 @@ if (pdpIndex !== -1 && !pdp) throw new Error("--pdp needs a base URL");
 const corpus = JSON.parse(await readFile(vectorsPath, "utf8"));
 const vectorsById = new Map(corpus.vectors.map((vector) => [vector.id, vector]));
 assert.equal(vectorsById.size, corpus.vectors.length, "vector ids are unique");
+checkSequencesDistinct(corpus.vectors, corpus.scenario);
 for (const vector of corpus.vectors) {
   if (vector.kind === "sequence") checkSequence(vector, corpus.scenario, vectorsById);
   else if (vector.kind === "batch") checkBatch(vector);
