@@ -57,6 +57,10 @@ a mapping error:
 The default mapping does not send `aud` to the PDP. The second vector therefore
 tests the PEP, and any PDP that also receives the token's claims another way.
 
+The scenario policy checks the server only when `context.mcp_server` is
+present, because the other vectors do not carry it. Do not copy that rule as it
+is: a PDP shared by several servers should deny a request that does not name one.
+
 ## PEP-side use
 
 A step may carry `pep_event`, the dispatch outcome the PEP observed for that
