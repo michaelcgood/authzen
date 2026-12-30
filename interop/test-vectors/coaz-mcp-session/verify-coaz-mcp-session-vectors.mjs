@@ -11,7 +11,9 @@
 // flag, that every sequence named in also_conformant holds the requests a
 // PEP sends when it records a cancelled call's effects anyway, that no two
 // sequences have the same steps and pep_events, and that every pep_event the
-// scenario defines is used. With --pdp, it also POSTs each request to <url>/access/v1/evaluation or
+// scenario defines is used. For the gateway vectors, it rebuilds each request, or
+// the mapping error, from the token, the call and the gateway's configuration.
+// With --pdp, it also POSTs each request to <url>/access/v1/evaluation or
 // <url>/access/v1/evaluations and compares the decisions. The PDP must be
 // configured with the scenario policy.
 
@@ -36,7 +38,7 @@ function cleanSession() {
 }
 
 // The scenario policy, as stated in the vectors file.
-function decide(request) {
+function decide(request, { gateway }) {
   if (request.action?.name !== "tools/call") return false;
   if (request.resource?.type !== "tool") return false;
   if (!PERMITTED_TOOLS.has(request.resource.id)) return false;
@@ -47,6 +49,10 @@ function decide(request) {
     session.untrusted_input === true
   ) {
     return false;
+  }
+  if (Object.hasOwn(request.context ?? {}, "mcp_server")) {
+    const permitted = gateway.upstreams[gateway.permitted_servers[request.resource.id]];
+    if (!permitted || request.context.mcp_server !== permitted.identifier) return false;
   }
   return true;
 }
@@ -91,7 +97,7 @@ function checkSequence(vector, scenario, vectorsById) {
   for (const [index, step] of vector.steps.entries()) {
     const where = `${vector.id} step ${index + 1}`;
     assert.deepEqual(step.request.context.session, expected[index], `${where}: context.session`);
-    assert.equal(decide(step.request), step.expected_decision, `${where}: expected_decision`);
+    assert.equal(decide(step.request, scenario), step.expected_decision, `${where}: expected_decision`);
     if (!step.expected_decision) {
       assert.equal(step.dispatched, false, `${where}: a denied call is never dispatched`);
     }
@@ -143,9 +149,61 @@ function checkSequencesDistinct(vectors, scenario) {
   }
 }
 
-function checkBatch(vector) {
-  const decisions = batchItems(vector.request).map(decide);
+function checkBatch(vector, scenario) {
+  const decisions = batchItems(vector.request).map((item) => decide(item, scenario));
   assert.deepEqual(decisions, vector.expected_decisions, `${vector.id}: expected_decisions`);
+}
+
+// What a gateway PEP does with a call under the scenario rule: the default
+// tools/call mapping plus context.mcp_server, or a mapping error.
+function mapGatewayCall(call, gateway) {
+  const { identifier } = gateway.upstreams[call.upstream];
+  if (!identifier) return { expected_error: { code: -32602 } };
+  return {
+    request: {
+      subject: { type: "identity", id: call.token.sub },
+      action: { name: "tools/call" },
+      resource: { type: "tool", id: call.params.name },
+      context: { agent: call.token.client_id, mcp_server: identifier },
+    },
+  };
+}
+
+function checkGateway(vector, scenario) {
+  const { gateway } = scenario;
+  for (const [index, call] of vector.calls.entries()) {
+    const where = `${vector.id} call ${index + 1}`;
+    const upstream = gateway.upstreams[call.upstream];
+    assert.ok(upstream?.tools.includes(call.params.name), `${where}: ${call.upstream} does not offer the tool`);
+    assert.equal(call.token.aud, gateway.audience, `${where}: the PEP would reject this audience`);
+    const mapped = mapGatewayCall(call, gateway);
+    assert.deepEqual(call.expected_error, mapped.expected_error, `${where}: expected_error`);
+    assert.deepEqual(call.request, mapped.request, `${where}: request`);
+    if (mapped.request) {
+      assert.equal(decide(call.request, scenario), call.expected_decision, `${where}: expected_decision`);
+    } else {
+      assert.ok(!Object.hasOwn(call, "expected_decision"), `${where}: a mapping error has no decision`);
+    }
+  }
+}
+
+// An edit to the scenario or a vector can leave every call consistent but no
+// longer testing its case, so check that each of the three cases is present.
+function checkGatewayCases(vectors) {
+  const calls = vectors.filter((vector) => vector.kind === "gateway").flatMap((vector) => vector.calls);
+  const sent = calls.filter((call) => call.request);
+  assert.ok(
+    sent.some((a) => sent.some((b) =>
+      a.request.resource.id === b.request.resource.id &&
+      a.request.context.mcp_server !== b.request.context.mcp_server &&
+      a.expected_decision !== b.expected_decision)),
+    "no gateway calls name the same tool on two servers with different decisions",
+  );
+  assert.ok(
+    sent.some((call) => call.expected_decision && call.token.aud !== call.request.context.mcp_server),
+    "no permitted gateway call has an aud that differs from context.mcp_server",
+  );
+  assert.ok(calls.some((call) => call.expected_error), "no gateway call is a mapping error");
 }
 
 async function post(url, body) {
@@ -163,6 +221,12 @@ async function checkPdp(vector, base) {
     for (const [index, step] of vector.steps.entries()) {
       const result = await post(`${base}/access/v1/evaluation`, step.request);
       assert.equal(result.decision, step.expected_decision, `PDP: ${vector.id} step ${index + 1}`);
+    }
+  } else if (vector.kind === "gateway") {
+    for (const [index, call] of vector.calls.entries()) {
+      if (!call.request) continue; // a mapping error never reaches the PDP
+      const result = await post(`${base}/access/v1/evaluation`, call.request);
+      assert.equal(result.decision, call.expected_decision, `PDP: ${vector.id} call ${index + 1}`);
     }
   } else {
     const result = await post(`${base}/access/v1/evaluations`, vector.request);
@@ -183,9 +247,11 @@ const corpus = JSON.parse(await readFile(vectorsPath, "utf8"));
 const vectorsById = new Map(corpus.vectors.map((vector) => [vector.id, vector]));
 assert.equal(vectorsById.size, corpus.vectors.length, "vector ids are unique");
 checkSequencesDistinct(corpus.vectors, corpus.scenario);
+checkGatewayCases(corpus.vectors);
 for (const vector of corpus.vectors) {
   if (vector.kind === "sequence") checkSequence(vector, corpus.scenario, vectorsById);
-  else if (vector.kind === "batch") checkBatch(vector);
+  else if (vector.kind === "batch") checkBatch(vector, corpus.scenario);
+  else if (vector.kind === "gateway") checkGateway(vector, corpus.scenario);
   else throw new Error(`${vector.id}: unknown kind ${vector.kind}`);
   if (pdp) await checkPdp(vector, pdp);
 }

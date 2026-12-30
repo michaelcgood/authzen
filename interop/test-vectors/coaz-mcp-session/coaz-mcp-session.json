@@ -1,6 +1,6 @@
 {
   "title": "COAZ-MCP agent session vectors (illustrative)",
-  "status": "Non-normative. No AuthZEN specification defines how agent session state reaches the PDP yet; context.session is an illustrative carrier pending an agent profile (openid/authzen#823).",
+  "status": "Non-normative. No AuthZEN specification defines how agent session state reaches the PDP yet; context.session is an illustrative carrier pending an agent profile (openid/authzen#823). The gateway vectors carry the upstream server's identity in context.mcp_server, as proposed in openid/authzen#830 and not yet part of the binding.",
   "specifications": {
     "authorization_api": "../../../api/authorization-api-1_0.md#access-evaluations-request",
     "coaz_mcp_binding": "../../../profiles/authzen-coaz-mcp-binding-1_0.md"
@@ -30,6 +30,10 @@
       {
         "effect": "deny",
         "when": "resource.id is http.post and context.session.private_data and context.session.untrusted_input are both true"
+      },
+      {
+        "effect": "deny",
+        "when": "context.mcp_server is present and is not the identifier of the server that scenario.gateway.permitted_servers lists for resource.id"
       }
     ],
     "pep_session_rule": "After a call is permitted and dispatched, the PEP sets each flag in the tool's sets to true for the next request. A denied call changes nothing. If the PEP knows a permitted call was never dispatched, it may leave the session unchanged. If the PEP cannot tell whether a call was dispatched (for example, a timeout after dispatch), it must treat the call as dispatched.",
@@ -39,6 +43,40 @@
         "completed": "The call was dispatched and its result returned. dispatched is true.",
         "cancelled_before_dispatch": "The PEP cancelled the permitted call before dispatching it, and knows it never ran. dispatched is false.",
         "timeout_after_dispatch": "The PEP dispatched the call, but no result arrived before its timeout. Whether the call ran is unknown. dispatched is true."
+      }
+    },
+    "gateway": {
+      "description": "Used by the gateway vectors only. One aggregating gateway is the PEP for several upstream MCP servers. Clients hold tokens whose aud is the gateway. The PEP validates that audience, then sets context.mcp_server to the configured identifier of the upstream server the call is routed to. If that server has no configured identifier, the PEP returns a mapping error and does not call the PDP. It never falls back to aud.",
+      "audience": "https://gateway.example.com/mcp",
+      "upstreams": {
+        "crm": {
+          "identifier": "https://crm.example.com/mcp",
+          "tools": [
+            "crm.query_customers"
+          ]
+        },
+        "web": {
+          "identifier": "https://web.example.com/mcp",
+          "tools": [
+            "web.fetch"
+          ]
+        },
+        "archive": {
+          "identifier": "https://archive.example.com/mcp",
+          "tools": [
+            "crm.query_customers"
+          ]
+        },
+        "unconfigured": {
+          "identifier": null,
+          "tools": [
+            "web.fetch"
+          ]
+        }
+      },
+      "permitted_servers": {
+        "crm.query_customers": "crm",
+        "web.fetch": "web"
       }
     }
   },
@@ -380,6 +418,128 @@
         true,
         true,
         false
+      ]
+    },
+    {
+      "id": "gateway-same-tool-name-on-two-servers",
+      "description": "Two upstream servers offer a tool with the same name. The two requests differ only in context.mcp_server, and the policy permits the tool on one server only. A PDP that looks the tool up by resource.id alone gives both calls the same decision and fails.",
+      "kind": "gateway",
+      "calls": [
+        {
+          "upstream": "crm",
+          "token": {
+            "sub": "alice@example.com",
+            "client_id": "https://agents.example.com/support-assistant",
+            "aud": "https://gateway.example.com/mcp"
+          },
+          "params": {
+            "name": "crm.query_customers"
+          },
+          "request": {
+            "subject": {
+              "type": "identity",
+              "id": "alice@example.com"
+            },
+            "action": {
+              "name": "tools/call"
+            },
+            "resource": {
+              "type": "tool",
+              "id": "crm.query_customers"
+            },
+            "context": {
+              "agent": "https://agents.example.com/support-assistant",
+              "mcp_server": "https://crm.example.com/mcp"
+            }
+          },
+          "expected_decision": true
+        },
+        {
+          "upstream": "archive",
+          "token": {
+            "sub": "alice@example.com",
+            "client_id": "https://agents.example.com/support-assistant",
+            "aud": "https://gateway.example.com/mcp"
+          },
+          "params": {
+            "name": "crm.query_customers"
+          },
+          "request": {
+            "subject": {
+              "type": "identity",
+              "id": "alice@example.com"
+            },
+            "action": {
+              "name": "tools/call"
+            },
+            "resource": {
+              "type": "tool",
+              "id": "crm.query_customers"
+            },
+            "context": {
+              "agent": "https://agents.example.com/support-assistant",
+              "mcp_server": "https://archive.example.com/mcp"
+            }
+          },
+          "expected_decision": false
+        }
+      ]
+    },
+    {
+      "id": "gateway-audience-differs-from-upstream",
+      "description": "The token's aud is the gateway and context.mcp_server is the upstream server. The PEP has validated the audience, so the difference alone is no reason to deny, and the call is permitted.",
+      "kind": "gateway",
+      "calls": [
+        {
+          "upstream": "web",
+          "token": {
+            "sub": "alice@example.com",
+            "client_id": "https://agents.example.com/support-assistant",
+            "aud": "https://gateway.example.com/mcp"
+          },
+          "params": {
+            "name": "web.fetch"
+          },
+          "request": {
+            "subject": {
+              "type": "identity",
+              "id": "alice@example.com"
+            },
+            "action": {
+              "name": "tools/call"
+            },
+            "resource": {
+              "type": "tool",
+              "id": "web.fetch"
+            },
+            "context": {
+              "agent": "https://agents.example.com/support-assistant",
+              "mcp_server": "https://web.example.com/mcp"
+            }
+          },
+          "expected_decision": true
+        }
+      ]
+    },
+    {
+      "id": "gateway-upstream-identifier-missing",
+      "description": "The gateway has no identifier configured for the upstream server. This is a mapping error, so the PDP is not called. The token's aud would resolve to a single string, but it names the gateway, and the PEP does not fall back to it.",
+      "kind": "gateway",
+      "calls": [
+        {
+          "upstream": "unconfigured",
+          "token": {
+            "sub": "alice@example.com",
+            "client_id": "https://agents.example.com/support-assistant",
+            "aud": "https://gateway.example.com/mcp"
+          },
+          "params": {
+            "name": "web.fetch"
+          },
+          "expected_error": {
+            "code": -32602
+          }
+        }
       ]
     }
   ]

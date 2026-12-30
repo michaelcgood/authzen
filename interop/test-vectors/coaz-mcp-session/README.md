@@ -9,8 +9,9 @@ an agent profile defines one (see
 
 Every request uses the default `tools/call` mapping of the
 [COAZ-MCP binding](../../../profiles/authzen-coaz-mcp-binding-1_0.md). The
-scenario is stated in the file: three tools, a two-rule policy, and the rule the
-PEP follows to update the session after each call. A PDP configured with that
+gateway vectors add `context.mcp_server` to it (see [Gateway vectors](#gateway-vectors)).
+The scenario is stated in the file: three tools, a three-rule policy, and the rule
+the PEP follows to update the session after each call. A PDP configured with that
 policy should return the expected decisions.
 
 The corpus covers:
@@ -25,12 +26,36 @@ The corpus covers:
 - the same calls as one `/access/v1/evaluations` batch, where items are
   independent ([Access Evaluations API](../../../api/authorization-api-1_0.md#access-evaluations-request))
   and no state carries from one item to the next;
-- a batch in which one item carries its own session.
+- a batch in which one item carries its own session;
+- calls through a gateway that fronts several MCP servers.
 
 The PEP rule for an unknown outcome is deliberately conservative: if the PEP
 cannot tell whether a permitted call was dispatched (for example, a timeout
 after dispatch), it records the call's effects as if it ran. Only a call the
 PEP knows was never dispatched may leave the session unchanged.
+
+## Gateway vectors
+
+These vectors follow Option A in
+[#830](https://github.com/openid/authzen/issues/830), which is still under
+discussion: the PEP names the target server in `context.mcp_server`. They will
+change if the binding settles on something else. The other vectors do not use
+the field.
+
+Each call gives the validated token claims, the tool call and the upstream
+server it is routed to. The expected result is a request with its decision, or
+a mapping error:
+
+- `gateway-same-tool-name-on-two-servers`: the requests differ only in
+  `context.mcp_server`, and only one is permitted.
+- `gateway-audience-differs-from-upstream`: `aud` names the gateway and
+  `context.mcp_server` names the upstream server. The call is permitted.
+- `gateway-upstream-identifier-missing`: the gateway has no identifier for the
+  upstream server. The PEP returns `-32602`, does not fall back to `aud`, and
+  does not call the PDP. Only a PEP-side test can check this one.
+
+The default mapping does not send `aud` to the PDP. The second vector therefore
+tests the PEP, and any PDP that also receives the token's claims another way.
 
 ## PEP-side use
 
@@ -75,5 +100,7 @@ each `pep_event` against the step's `dispatched` flag, and each
 `also_conformant` sequence against the requests a PEP sends when it records a
 cancelled call's effects. It fails if two sequences have the same steps and
 `pep_event`s, or if a `pep_event` value is used by no sequence, so a dropped
-`pep_event` cannot silently turn one case into a copy of another. With `--pdp`, it
-also sends each request to the PDP and compares the decisions.
+`pep_event` cannot silently turn one case into a copy of another. It rebuilds
+each gateway request or mapping error from the call and the gateway's
+configuration, and fails if any of the three gateway cases is missing. With
+`--pdp`, it also sends each request to the PDP and compares the decisions.
